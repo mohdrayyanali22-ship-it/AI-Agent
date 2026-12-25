@@ -64,6 +64,22 @@ describe("chat", () => {
     await expect(chat("system", "user")).rejects.toThrow("GEMINI_MODEL is not configured");
   });
 
+  it("uses GEMINI_CRITIC_MODEL and logs the critic stage model", async () => {
+    vi.stubEnv("GEMINI_API_KEY", "test-key");
+    vi.stubEnv("GEMINI_MODEL", "gemini-main");
+    vi.stubEnv("GEMINI_CRITIC_MODEL", "models/gemini-critic");
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }), { status: 200 }),
+    );
+    const logMock = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(chat("system", "user", { stage: "critic" })).resolves.toBe("ok");
+
+    expect(String(fetchMock.mock.calls[0][0])).toContain("gemini-critic");
+    expect(logMock).toHaveBeenCalledWith("[llm] critic using model gemini-critic");
+  });
+
   it("succeeds after two retryable 503 responses", async () => {
     vi.useFakeTimers();
     vi.spyOn(Math, "random").mockReturnValue(0);
@@ -118,5 +134,30 @@ describe("chat", () => {
     await expect(result).resolves.toBe("fallback ok");
     expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(String(fetchMock.mock.calls[5][0])).toContain("gemini-fallback");
+  });
+
+  it("uses the writer model and falls back to critic before main", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.stubEnv("GEMINI_API_KEY", "test-key");
+    vi.stubEnv("GEMINI_MODEL", "gemini-main");
+    vi.stubEnv("GEMINI_CRITIC_MODEL", "gemini-critic");
+    vi.stubEnv("GEMINI_WRITER_MODEL", "gemini-writer");
+    const fetchMock = vi.fn<typeof fetch>();
+    for (let i = 0; i < 5; i += 1) {
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: "writer busy" } }), { status: 503 }));
+    }
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "critic fallback" }] } }] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = chat("system", "user", { stage: "assembler" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(4_000);
+    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(16_000);
+
+    await expect(result).resolves.toBe("critic fallback");
+    expect(String(fetchMock.mock.calls[0][0])).toContain("gemini-writer");
+    expect(String(fetchMock.mock.calls[5][0])).toContain("gemini-critic");
   });
 });

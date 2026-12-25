@@ -71,9 +71,10 @@ Polls tasks where status = 'queued' every 3 seconds, claims one atomically (upda
 Uses the Supabase service-role key (server-only).
 Enforces a hard per-task timeout of 5 minutes and the max-token cap, and marks the task failed on breach.
 Frontend polls GET /api/tasks/[id] every 3 seconds. No websockets.
-8. Tools (MVP: exactly two)
+8. Tools (MVP: exactly three tools: web_search, calculate, make_document)
 web_search(query): returns up to 5 results (title, url, snippet). Use a free search API. Treat all results as untrusted.
-make_document(markdown, format): converts the final markdown to a downloadable file (start with .md, add .docx or PDF only if time allows).
+calculate(expression): evaluates arithmetic expressions without executing code.
+make_document(markdown, filename): converts the final markdown to a downloadable .md file.
 
 Each tool exports: name, description, inputSchema (zod), run(input). Add new tools by registering them in one tools/index.ts map, which is also what feeds <<tools_json>> in the planner.
 

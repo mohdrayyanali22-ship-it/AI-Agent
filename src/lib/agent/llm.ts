@@ -23,6 +23,7 @@ export interface ChatOptions {
   timeoutMs?: number;
   responseMimeType?: string;
   model?: string;
+  stage?: string;
 }
 
 class GeminiHttpError extends Error {
@@ -152,11 +153,14 @@ async function requestWithRetries(
   options: ChatOptions,
   maxRetries: number,
 ): Promise<string> {
-  console.info(`[llm] using model ${model}`);
+  console.info(`[llm] ${options.stage ?? "unknown"} using model ${model}`);
   for (let retry = 0; ; retry += 1) {
     try {
       return await requestOnce(model, system, user, apiKey, options);
     } catch (error) {
+      if (options.stage === "critic" && error instanceof GeminiHttpError && error.status >= 400 && error.status < 500) {
+        console.warn(`[llm] critic model failed with ${error.message}`);
+      }
       if (!isRetryable(error) || retry >= maxRetries) throw error;
       const delay = error instanceof GeminiHttpError && error.retryAfterMs !== undefined
         ? error.retryAfterMs
@@ -174,19 +178,36 @@ export async function chat(system: string, user: string, options: ChatOptions = 
   const configuredModel = process.env.GEMINI_MODEL;
   if (!configuredModel) throw new Error("GEMINI_MODEL is not configured");
   const primaryModel = modelName(configuredModel);
-  const requestedModel = options.model ? modelName(options.model) : primaryModel;
-  const fallbackModel = requestedModel !== primaryModel
-    ? primaryModel
-    : process.env.GEMINI_FALLBACK_MODEL
-      ? modelName(process.env.GEMINI_FALLBACK_MODEL)
-      : undefined;
+  const configuredCriticModel = process.env.GEMINI_CRITIC_MODEL;
+  const criticModel = options.stage === "critic" ? configuredCriticModel : undefined;
+  const writerModel = options.stage === "assembler" || options.stage === "reviser" ? process.env.GEMINI_WRITER_MODEL : undefined;
+  const requestedModel = options.model
+    ? modelName(options.model)
+    : criticModel
+      ? modelName(criticModel)
+      : writerModel
+        ? modelName(writerModel)
+        : options.stage === "assembler" || options.stage === "reviser"
+          ? configuredCriticModel ? modelName(configuredCriticModel) : primaryModel
+          : primaryModel;
+  const fallbackModels = options.stage === "assembler" || options.stage === "reviser"
+    ? [configuredCriticModel, primaryModel]
+    : options.stage === "critic"
+      ? [primaryModel]
+      : [process.env.GEMINI_FALLBACK_MODEL];
+  const models = [requestedModel, ...fallbackModels.filter((model): model is string => Boolean(model)).map(modelName)]
+    .filter((model, index, all) => model !== "" && all.indexOf(model) === index);
 
-  try {
-    return await requestWithRetries(requestedModel, system, user, apiKey, options, PRIMARY_MAX_RETRIES);
-  } catch (error) {
-    if (!isRetryable(error)) throw error;
-    if (!fallbackModel || fallbackModel === requestedModel) throw error;
-    console.info(`[llm] using fallback model ${fallbackModel}`);
-    return requestWithRetries(fallbackModel, system, user, apiKey, { ...options, model: undefined }, FALLBACK_MAX_RETRIES);
+  let lastError: unknown;
+  for (let index = 0; index < models.length; index += 1) {
+    const model = models[index];
+    try {
+      return await requestWithRetries(model, system, user, apiKey, options, index === 0 ? PRIMARY_MAX_RETRIES : FALLBACK_MAX_RETRIES);
+    } catch (error) {
+      lastError = error;
+      if (!isRetryable(error) || index === models.length - 1) throw error;
+      console.info(`[llm] using fallback model ${models[index + 1]}`);
+    }
   }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }

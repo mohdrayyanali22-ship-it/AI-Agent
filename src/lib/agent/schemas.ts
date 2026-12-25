@@ -22,6 +22,7 @@ export const domainProfileSchema = z.object({
   risk_level: z.enum(["low", "medium", "high"]),
   disclaimer: z.string(),
   common_mistakes: z.array(z.string()),
+  official_source_domains: z.array(z.string()).max(5).default([]),
 });
 
 export const planStepSchema = z.object({

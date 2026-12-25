@@ -20,7 +20,7 @@ describe("agent schemas", () => {
     expect(domainProfileSchema.parse({
       expert_role: "Strategist", key_terms: [], output_format: "plan", output_template: [{ section: "Plan", purpose: "Actions" }],
       quality_checklist: [], research_needs: [], risk_level: "low", disclaimer: "", common_mistakes: [],
-    })).toBeTruthy();
+    })).toMatchObject({ official_source_domains: [] });
     expect(stepResultSchema.parse({ result: "Done", sources: [], assumptions_made: [], confidence: "high", needs_tool: null })).toBeTruthy();
     expect(criticReviewSchema.parse({ checklist_results: [], unsupported_claims: [], missing_sections: [], overall_score: 8, verdict: "approve", revision_instructions: [] })).toBeTruthy();
   });

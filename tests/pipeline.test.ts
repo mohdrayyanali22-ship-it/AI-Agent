@@ -1,11 +1,72 @@
 import { describe, expect, it, vi } from "vitest";
-import { loadRunState, normalizeLiteralNewlines, runPipeline } from "../src/lib/agent/pipeline";
+import { cleanAssembledMarkdown, cleanAssumptions, extractConstraintTerms, groupSources, loadRunState, missingDraftTerms, normalizeLiteralNewlines, runPipeline } from "../src/lib/agent/pipeline";
 
 describe("pipeline", () => {
+  it("extracts named technology, tool, region, and audience terms", () => {
+    expect(extractConstraintTerms("Build a Python API with React for the HR team in India")).toEqual(expect.arrayContaining(["Python", "API", "React", "HR", "India"]));
+  });
+
   it("converts literal newlines outside fenced code blocks only", () => {
     const input = "Before\\nAfter\n```ts\nconst value = \\\"one\\ntwo\\\";\n```\nEnd\\n";
 
     expect(normalizeLiteralNewlines(input)).toBe("Before\nAfter\n```ts\nconst value = \\\"one\\ntwo\\\";\n```\nEnd\n");
+  });
+
+  it("removes a template purpose printed immediately below its heading", () => {
+    const markdown = "# Plan\nActions to take and sequence\n\nActual content";
+
+    expect(cleanAssembledMarkdown(markdown, [{ section: "Plan", purpose: "Actions to take and sequence" }]))
+      .toBe("# Plan\n\nActual content");
+  });
+
+  it("keeps the more specific heading when headings have no content between them", () => {
+    const markdown = "# Overview\n\n## Executive Summary\nSummary content";
+
+    expect(cleanAssembledMarkdown(markdown, [])).toBe("## Executive Summary\nSummary content");
+  });
+
+  it("matches numeric constraints by digits instead of formatting", () => {
+    const intake = { constraints: ["INR 50,000", "₹50000"], domain: "budget" } as Parameters<typeof missingDraftTerms>[0];
+    expect(missingDraftTerms(intake, "The budget is 50000 INR.")).toEqual([]);
+  });
+
+  it("deduplicates and removes document-only assumptions", () => {
+    expect(cleanAssumptions([
+      "Assume the user is in India",
+      "assume the user is in india",
+      "The executive summary will be concise",
+      "Use the step results carefully",
+      "Assume the user is in India",
+    ])).toEqual(["Assume the user is in India"]);
+  });
+
+  it("groups tagged official and other sources", () => {
+    expect(groupSources(
+      ["https://regulator.gov/a", "https://blog.example/a", "https://regulator.gov/a"],
+      { "https://regulator.gov/a": "official", "https://blog.example/a": "other" },
+    )).toEqual({
+      official: ["https://regulator.gov/a"],
+      other: ["https://blog.example/a"],
+    });
+  });
+
+  it("runs the second intake call before confirmation is returned", async () => {
+    const runId = `intake-confirm-${Date.now()}`;
+    const intake = (ready: boolean) => JSON.stringify({ domain: "finance", goal: "Make a budget", audience: "owner", constraints: [], known_facts: [], missing_info: [], clarifying_questions: ready ? [] : ["What country?"], ready_to_proceed: ready, assumptions_if_proceeding: ready ? ["Interpretation: monthly means calendar month"] : [] });
+    const chatMock = vi.fn().mockResolvedValueOnce(intake(false)).mockResolvedValueOnce(intake(true));
+
+    const first = await runPipeline("Make a budget", { runId, chatFn: chatMock });
+    expect(first.status).toBe("needs_clarification");
+    const confirmation = await runPipeline("Make a budget", {
+      runId,
+      answers: "India",
+      resumeState: await loadRunState(runId),
+      stopAfterIntake: true,
+      chatFn: chatMock,
+    });
+
+    expect(confirmation.status).toBe("intake_confirmation");
+    expect(chatMock).toHaveBeenCalledTimes(2);
   });
 
   it("propagates LLM errors without retrying or wrapping them", async () => {
@@ -44,10 +105,11 @@ describe("pipeline", () => {
     const chatMock = vi.fn(async () => responses.shift() ?? "");
 
     const result = await runPipeline("Create a marketing plan", { chatFn: chatMock });
+    const state = await loadRunState(result.runId);
 
     expect(result.status).toBe("completed");
     if (result.status === "completed") {
-      expect(result.stepResults[0].result).toContain("Tool skipped because tools are not built yet: web_search");
+      expect(state.toolCalls[0].output).toContain("web_search unavailable: no API key");
       expect(result.markdown).toContain("# Draft");
     }
     expect(chatMock).toHaveBeenCalledTimes(6);
@@ -107,5 +169,70 @@ describe("pipeline", () => {
     expect(resumedChat).toHaveBeenCalledTimes(3);
     expect(resumedChat.mock.calls.map((call) => String(call[1])).join("\n")).not.toContain("First step");
     expect(resumedChat.mock.calls.map((call) => String(call[1])).join("\n")).not.toContain("Second step");
+  });
+
+  it("skips an unavailable tool without crashing the pipeline", async () => {
+    const runId = "test-unavailable-tool-" + Date.now();
+    const responses = [
+      JSON.stringify({ domain: "testing", goal: "Try a tool", audience: null, constraints: [], known_facts: [], missing_info: [], clarifying_questions: [], ready_to_proceed: true, assumptions_if_proceeding: [] }),
+      JSON.stringify({ expert_role: "Tester", key_terms: [], output_format: "plan", output_template: [{ section: "Plan", purpose: "Output" }], quality_checklist: [], research_needs: [], risk_level: "low", disclaimer: "", common_mistakes: [] }),
+      JSON.stringify({ steps: [{ step_no: 1, title: "Try", description: "Try it", tool: "not_registered", tool_input: "value", depends_on: [], produces: "Plan" }] }),
+      JSON.stringify({ result: "Continued without the tool", sources: ["invented"], assumptions_made: [], confidence: "medium", needs_tool: null }),
+      "# Done",
+      JSON.stringify({ checklist_results: [], unsupported_claims: [], missing_sections: [], overall_score: 9, verdict: "approve", revision_instructions: [] }),
+    ];
+    const chatMock = vi.fn(async () => responses.shift() ?? "");
+
+    const result = await runPipeline("Try a tool", { runId, availableTools: [], chatFn: chatMock });
+    const state = await loadRunState(runId);
+
+    expect(result.status).toBe("completed");
+    expect(state.toolCalls[0].output).toContain("not_registered unavailable");
+    expect(result.status === "completed" && result.stepResults[0].sources).toEqual([]);
+  });
+
+  it("retries a domain profile when extracted terms are missing", async () => {
+    const responses = [
+      JSON.stringify({ domain: "software", goal: "Build an API", audience: "HR", constraints: [], known_facts: [], missing_info: [], clarifying_questions: [], ready_to_proceed: true, assumptions_if_proceeding: [] }),
+      JSON.stringify({ expert_role: "Generalist", key_terms: [], output_format: "plan", output_template: [{ section: "Plan", purpose: "Actions" }], quality_checklist: [], research_needs: [], risk_level: "low", disclaimer: "", common_mistakes: [] }),
+      JSON.stringify({ expert_role: "Python API specialist", key_terms: ["Python", "React"], output_format: "plan", output_template: [{ section: "Plan", purpose: "Actions" }], quality_checklist: ["Python-specific content", "API-specific content", "React-specific content", "India-specific content", "HR-specific content"], research_needs: [], risk_level: "low", disclaimer: "", common_mistakes: [] }),
+      JSON.stringify({ steps: [{ step_no: 1, title: "Plan", description: "Plan", tool: null, tool_input: null, depends_on: [], produces: "Plan" }] }),
+      JSON.stringify({ result: "Python API React India HR", sources: [], assumptions_made: [], confidence: "high", needs_tool: null }),
+      "Python API React India HR",
+      JSON.stringify({ checklist_results: [], unsupported_claims: [], missing_sections: [], overall_score: 9, verdict: "approve", revision_instructions: [] }),
+    ];
+    const messages: string[] = [];
+    const chatMock = vi.fn(async (_system: string, user: string) => {
+      messages.push(user);
+      return responses.shift() ?? "";
+    });
+
+    await runPipeline("Build a Python API with React for the HR team in India", { chatFn: chatMock });
+
+    expect(messages[2]).toContain("Add checklist items that require specific content for:");
+    expect(messages[2]).toContain("Python");
+  });
+
+  it("forces critic revision when the assembled draft omits a constraint term", async () => {
+    const reviews: string[] = [];
+    const responses = [
+      JSON.stringify({ domain: "software", goal: "Build Python software", audience: "India team", constraints: ["Python", "India"], known_facts: [], missing_info: [], clarifying_questions: [], ready_to_proceed: true, assumptions_if_proceeding: [] }),
+      JSON.stringify({ expert_role: "Python specialist", key_terms: ["Python"], output_format: "plan", output_template: [{ section: "Plan", purpose: "Actions" }], quality_checklist: ["Python-specific content", "India-specific content"], research_needs: [], risk_level: "low", disclaimer: "", common_mistakes: [] }),
+      JSON.stringify({ steps: [{ step_no: 1, title: "Plan", description: "Plan", tool: null, tool_input: null, depends_on: [], produces: "Plan" }] }),
+      JSON.stringify({ result: "Generic plan", sources: [], assumptions_made: [], confidence: "high", needs_tool: null }),
+      "Generic draft without required terms",
+      JSON.stringify({ checklist_results: [], unsupported_claims: [], missing_sections: [], overall_score: 9, verdict: "approve", revision_instructions: [] }),
+      "Python India revised draft",
+      JSON.stringify({ checklist_results: [], unsupported_claims: [], missing_sections: [], overall_score: 9, verdict: "approve", revision_instructions: [] }),
+    ];
+    const chatMock = vi.fn(async () => responses.shift() ?? "");
+
+    const result = await runPipeline("Build Python software for an India team", {
+      chatFn: chatMock,
+      onCritic: (review) => reviews.push(review.verdict),
+    });
+
+    expect(reviews[0]).toBe("revise");
+    expect(result.status).toBe("completed");
   });
 });
